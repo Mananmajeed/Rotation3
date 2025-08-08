@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Operator Scheduling Dashboard</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/lucide-react/0.263.1/lucide-react.min.js"></script>
+    <script src="https://cdn.tailwindcss.com/"></script>
+</head>
+<body id="artifacts-component-root-html">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+        const { Plus, Users, Calendar, Settings, AlertTriangle, Check, X, Edit2, Trash2 } = lucide;
+
+        const OperatorSchedulerDashboard = () => {
+          // Initial data
+          const [operators, setOperators] = useState([
+            { name: 'Manan', trainedStations: ['Shrink Tubing', 'Knot Tying', 'Tip Crimp', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Cathy', trainedStations: ['Shrink Tubing', 'Knot Tying', 'Anyling', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Caroline', trainedStations: ['Shrink Tubing', 'Knot Tying', 'Anyling', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Rasti', trainedStations: ['Shrink Tubing', 'Knot Tying', 'Anyling', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Laura', trainedStations: ['Shrink Tubing', 'Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Jack', trainedStations: ['Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Jacklina', trainedStations: ['Knot Tying', 'Anyling'], unavailable: false, assignments: {} },
+            { name: 'Shabnam', trainedStations: ['Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Paulina', trainedStations: ['Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Amy', trainedStations: ['Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Anne', trainedStations: ['Knot Tying', 'Anyling', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Dylan', trainedStations: ['Knot Tying', 'Anyling', 'Tip Crimp', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Charlie', trainedStations: ['Knot Tying', 'Tip Crimp'], unavailable: false, assignments: {} },
+            { name: 'Majella', trainedStations: ['Knot Tying', 'Tip Crimp', 'Tip Inspection'], unavailable: false, assignments: {} },
+            { name: 'Daniel', trainedStations: ['Tip Crimp', 'Shrink Tubing'], unavailable: false, assignments: {} },
+            { name: 'Traci', trainedStations: ['Knot Tying'], unavailable: false, assignments: {} }
+          ]);
+
+          const [stations] = useState([
+            { name: 'Shrink Tubing', required: 2 },
+            { name: 'Knot Tying', required: 0 },
+            { name: 'Anyling', required: 2 },
+            { name: 'Tip Crimp', required: 4 },
+            { name: 'Tip Inspection', required: 1 }
+          ]);
+
+          const [activeTab, setActiveTab] = useState('schedule');
+          const [newEmployee, setNewEmployee] = useState({ name: '', stations: [] });
+          const [editingOperator, setEditingOperator] = useState(null);
+          const [assignments, setAssignments] = useState({ rotation1: {}, rotation2: {} });
+
+          const allStations = ['Shrink Tubing', 'Knot Tying', 'Anyling', 'Tip Crimp', 'Tip Inspection'];
+
+          // Helper function to check if operator can work at station
+          const canWork = (operator, station, rotation) => {
+            if (operator.unavailable) return false;
+            if (!operator.trainedStations.includes(station)) return false;
+            if (operator.assignments[rotation]) return false;
+            
+            // Check for consecutive same station rule
+            if (rotation === 2 && operator.assignments[1] === station && operator.trainedStations.length > 1) {
+              return false;
+            }
+            return true;
+          };
+
+          // Auto-assign operators to stations
+          const autoAssignOperators = () => {
+            const newAssignments = { rotation1: {}, rotation2: {} };
+            const operatorAssignments = operators.map(op => ({ ...op, assignments: {} }));
+
+            [1, 2].forEach(rotation => {
+              const rotationKey = `rotation${rotation}`;
+              
+              // First, assign operators to all regular stations (excluding Knot Tying)
+              stations.filter(station => station.name !== 'Knot Tying').forEach(station => {
+                const availableOps = operatorAssignments.filter(op => canWork(op, station.name, rotation));
+                const shuffled = [...availableOps].sort(() => Math.random() - 0.5);
+                
+                newAssignments[rotationKey][station.name] = [];
+                
+                for (let i = 0; i < Math.min(station.required, shuffled.length); i++) {
+                  const op = shuffled[i];
+                  op.assignments[rotation] = station.name;
+                  newAssignments[rotationKey][station.name].push(op.name);
+                }
+              });
+
+              // Then, assign all remaining available operators to Knot Tying
+              newAssignments[rotationKey]['Knot Tying'] = [];
+              operatorAssignments.forEach(op => {
+                if (!op.unavailable && !op.assignments[rotation] && op.trainedStations.includes('Knot Tying')) {
+                  op.assignments[rotation] = 'Knot Tying';
+                  newAssignments[rotationKey]['Knot Tying'].push(op.name);
+                }
+              });
+            });
+
+            setAssignments(newAssignments);
+            setOperators(operatorAssignments);
+          };
+
+          // Add new employee
+          const addEmployee = () => {
+            if (newEmployee.name && newEmployee.stations.length > 0) {
+              const newOp = {
+                name: newEmployee.name,
+                trainedStations: [...newEmployee.stations],
+                unavailable: false,
+                assignments: {}
+              };
+              setOperators([...operators, newOp]);
+              setNewEmployee({ name: '', stations: [] });
+            }
+          };
+
+          // Toggle operator availability
+          const toggleAvailability = (operatorName) => {
+            setOperators(prev => prev.map(op => 
+              op.name === operatorName ? { ...op, unavailable: !op.unavailable } : op
+            ));
+          };
+
+          // Update operator training
+          const updateOperatorTraining = (operatorName, newStations) => {
+            setOperators(prev => prev.map(op =>
+              op.name === operatorName ? { ...op, trainedStations: newStations } : op
+            ));
+            setEditingOperator(null);
+          };
+
+          // Delete employee
+          const deleteEmployee = (operatorName) => {
+            if (confirm(`Are you sure you want to delete ${operatorName}? This action cannot be undone.`)) {
+              setOperators(prevOperators => prevOperators.filter(op => op.name !== operatorName));
+              setAssignments({ rotation1: {}, rotation2: {} });
+            }
+          };
+
+          // Toggle station for new employee
+          const toggleStationForNewEmployee = (station) => {
+            setNewEmployee(prev => ({
+              ...prev,
+              stations: prev.stations.includes(station)
+                ? prev.stations.filter(s => s !== station)
+                : [...prev.stations, station]
+            }));
+          };
+
+          useEffect(() => {
+            // Only run auto-assignment on initial load
+            if (operators.length > 0 && Object.keys(assignments.rotation1).length === 0) {
+              autoAssignOperators();
+            }
+          }, []);
+
+          const getStationColor = (station) => {
+            const colors = {
+              'Shrink Tubing': 'bg-blue-100 text-blue-800',
+              'Knot Tying': 'bg-green-100 text-green-800',
+              'Anyling': 'bg-purple-100 text-purple-800',
+              'Tip Crimp': 'bg-orange-100 text-orange-800',
+              'Tip Inspection': 'bg-red-100 text-red-800'
+            };
+            return colors[station] || 'bg-gray-100 text-gray-800';
+          };
+
+          return React.createElement('div', { className: "min-h-screen bg-gray-50 p-6" },
+            React.createElement('div', { className: "max-w-7xl mx-auto" },
+              // Header
+              React.createElement('div', { className: "bg-white rounded-lg shadow-sm p-6 mb-6" },
+                React.createElement('h1', { className: "text-3xl font-bold text-gray-900 mb-2" }, 'Operator Scheduling Dashboard'),
+                React.createElement('p', { className: "text-gray-600" }, 'Manage operators and rotation schedules')
+              ),
+              
+              // Navigation
+              React.createElement('div', { className: "bg-white rounded-lg shadow-sm mb-6" },
+                React.createElement('div', { className: "border-b border-gray-200" },
+                  React.createElement('nav', { className: "flex space-x-8 px-6" },
+                    [
+                      { id: 'schedule', label: 'Schedule', icon: Calendar },
+                      { id: 'operators', label: 'Operators', icon: Users },
+                      { id: 'add-employee', label: 'Add Employee', icon: Plus }
+                    ].map(({ id, label, icon: Icon }) =>
+                      React.createElement('button', {
+                        key: id,
+                        onClick: () => setActiveTab(id),
+                        className: `py-4 px-2 border-b-2 font-medium text-sm flex items-center space-x-2 ${
+                          activeTab === id
+                            ? 'border-blue-500 text-blue-600'
+                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                        }`
+                      },
+                        React.createElement(Icon, { size: 18 }),
+                        React.createElement('span', null, label)
+                      )
+                    )
+                  )
+                )
+              ),
+
+              // Schedule Tab
+              activeTab === 'schedule' && React.createElement('div', { className: "space-y-6" },
+                React.createElement('div', { className: "bg-white rounded-lg shadow-sm p-6" },
+                  React.createElement('div', { className: "flex justify-between items-center mb-4" },
+                    React.createElement('h2', { className: "text-xl font-semibold text-gray-900" }, 'Rotation Assignments'),
+                    React.createElement('button', {
+                      onClick: autoAssignOperators,
+                      className: "bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 flex items-center space-x-2"
+                    },
+                      React.createElement(Settings, { size: 18 }),
+                      React.createElement('span', null, 'Regenerate Schedule')
+                    )
+                  ),
+                  
+                  React.createElement('div', { className: "grid md:grid-cols-2 gap-6" },
+                    [1, 2].map(rotation =>
+                      React.createElement('div', { key: rotation, className: "border rounded-lg p-4" },
+                        React.createElement('h3', { className: "text-lg font-medium mb-4 text-center bg-gray-50 py-2 rounded" },
+                          rotation === 1 ? 'First Half' : 'Second Half'
+                        ),
+                        
+                        React.createElement('div', { className: "space-y-3" },
+                          stations.map(station => {
+                            const rotationKey = `rotation${rotation}`;
+                            const assignedOps = assignments[rotationKey]?.[station.name] || [];
+                            const isUnderStaffed = station.required > 0 && assignedOps.length < station.required;
+                            
+                            return React.createElement('div', { key: station.name, className: "border rounded p-3" },
+                              React.createElement('div', { className: "flex justify-between items-center mb-2" },
+                                React.createElement('span', { className: "font-medium" }, station.name),
+                                React.createElement('div', { className: "flex items-center space-x-2" },
+                                  station.required > 0 && React.createElement('span', { className: "text-sm text-gray-600" },
+                                    `${assignedOps.length}/${station.required}`
+                                  ),
+                                  isUnderStaffed && React.createElement(AlertTriangle, { size: 16, className: "text-yellow-500" })
+                                )
+                              ),
+                              
+                              React.createElement('div', { className: "flex flex-wrap gap-1" },
+                                assignedOps.length > 0 ? (
+                                  assignedOps.map(opName =>
+                                    React.createElement('span', { key: opName, className: `px-2 py-1 rounded text-xs ${getStationColor(station.name)}` },
+                                      opName
+                                    )
+                                  )
+                                ) : React.createElement('span', { className: "text-gray-400 text-sm" }, 'No operators assigned')
+                              )
+                            );
+                          })
+                        )
+                      )
+                    )
+                  )
+                )
+              ),
+
+              // Operators Tab
+              activeTab === 'operators' && React.createElement('div', { className: "bg-white rounded-lg shadow-sm" },
+                React.createElement('div', { className: "p-6 border-b" },
+                  React.createElement('h2', { className: "text-xl font-semibold text-gray-900" }, 'Operator Management'),
+                  React.createElement('p', { className: "text-gray-600 mt-1" }, 'Manage operator availability and training')
+                ),
+                
+                React.createElement('div', { className: "overflow-x-auto" },
+                  React.createElement('table', { className: "w-full" },
+                    React.createElement('thead', { className: "bg-gray-50" },
+                      React.createElement('tr', null,
+                        React.createElement('th', { className: "px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase" }, 'Name'),
+                        React.createElement('th', { className: "px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase" }, 'Status'),
+                        React.createElement('th', { className: "px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase" }, 'Trained Stations'),
+                        React.createElement('th', { className: "px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase" }, 'Actions')
+                      )
+                    ),
+                    React.createElement('tbody', { className: "divide-y divide-gray-200" },
+                      operators.map((operator, index) =>
+                        React.createElement('tr', { key: operator.name, className: operator.unavailable ? 'bg-red-50' : '' },
+                          React.createElement('td', { className: "px-6 py-4" },
+                            React.createElement('span', { className: "font-medium text-gray-900" }, operator.name)
+                          ),
+                          React.createElement('td', { className: "px-6 py-4" },
+                            React.createElement('span', { className: `px-2 py-1 rounded-full text-xs ${operator.unavailable ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'}` },
+                              operator.unavailable ? 'On Holiday' : 'Available'
+                            )
+                          ),
+                          React.createElement('td', { className: "px-6 py-4" },
+                            React.createElement('div', { className: "flex flex-wrap gap-1" },
+                              operator.trainedStations.map(station =>
+                                React.createElement('span', { key: station, className: `px-2 py-1 rounded text-xs ${getStationColor(station)}` },
+                                  station
+                                )
+                              )
+                            )
+                          ),
+                          React.createElement('td', { className: "px-6 py-4" },
+                            React.createElement('div', { className: "flex space-x-2" },
+                              React.createElement('button', {
+                                onClick: () => toggleAvailability(operator.name),
+                                className: `p-1 rounded ${operator.unavailable ? 'text-green-600 hover:bg-green-100' : 'text-red-600 hover:bg-red-100'}`,
+                                title: operator.unavailable ? 'Mark Available' : 'Mark Unavailable'
+                              },
+                                React.createElement(operator.unavailable ? Check : X, { size: 16 })
+                              ),
+                              React.createElement('button', {
+                                onClick: () => setEditingOperator(operator),
+                                className: "p-1 rounded text-blue-600 hover:bg-blue-100",
+                                title: "Edit Training"
+                              },
+                                React.createElement(Edit2, { size: 16 })
+                              ),
+                              React.createElement('button', {
+                                onClick: (e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  deleteEmployee(operator.name);
+                                },
+                                className: "p-1 rounded text-red-600 hover:bg-red-100",
+                                title: "Delete Employee"
+                              },
+                                React.createElement(Trash2, { size: 16 })
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              ),
+
+              // Add Employee Tab
+              activeTab === 'add-employee' && React.createElement('div', { className: "bg-white rounded-lg shadow-sm p-6" },
+                React.createElement('h2', { className: "text-xl font-semibold text-gray-900 mb-6" }, 'Add New Employee'),
+                
+                React.createElement('div', { className: "max-w-md space-y-4" },
+                  React.createElement('div', null,
+                    React.createElement('label', { className: "block text-sm font-medium text-gray-700 mb-2" }, 'Employee Name'),
+                    React.createElement('input', {
+                      type: "text",
+                      value: newEmployee.name,
+                      onChange: (e) => setNewEmployee(prev => ({ ...prev, name: e.target.value })),
+                      className: "w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                      placeholder: "Enter employee name"
+                    })
+                  ),
+                  
+                  React.createElement('div', null,
+                    React.createElement('label', { className: "block text-sm font-medium text-gray-700 mb-2" }, 'Trained Stations'),
+                    React.createElement('div', { className: "space-y-2" },
+                      allStations.map(station =>
+                        React.createElement('label', { key: station, className: "flex items-center" },
+                          React.createElement('input', {
+                            type: "checkbox",
+                            checked: newEmployee.stations.includes(station),
+                            onChange: () => toggleStationForNewEmployee(station),
+                            className: "rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                          }),
+                          React.createElement('span', { className: "ml-2 text-sm text-gray-700" }, station)
+                        )
+                      )
+                    )
+                  ),
+                  
+                  React.createElement('button', {
+                    onClick: addEmployee,
+                    disabled: !newEmployee.name || newEmployee.stations.length === 0,
+                    className: "w-full bg-blue-600 text-white py-2 px-4 rounded-lg hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed"
+                  },
+                    'Add Employee'
+                  )
+                )
+              ),
+
+              // Edit Operator Modal
+              editingOperator && React.createElement('div', { className: "fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50" },
+                React.createElement('div', { className: "bg-white rounded-lg p-6 max-w-md w-full" },
+                  React.createElement('h3', { className: "text-lg font-semibold mb-4" }, `Edit Training - ${editingOperator.name}`),
+                  
+                  React.createElement('div', { className: "space-y-2 mb-4" },
+                    allStations.map(station =>
+                      React.createElement('label', { key: station, className: "flex items-center" },
+                        React.createElement('input', {
+                          type: "checkbox",
+                          checked: editingOperator.trainedStations.includes(station),
+                          onChange: (e) => {
+                            const newStations = e.target.checked
+                              ? [...editingOperator.trainedStations, station]
+                              : editingOperator.trainedStations.filter(s => s !== station);
+                            setEditingOperator({ ...editingOperator, trainedStations: newStations });
+                          },
+                          className: "rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                        }),
+                        React.createElement('span', { className: "ml-2 text-sm text-gray-700" }, station)
+                      )
+                    )
+                  ),
+                  
+                  React.createElement('div', { className: "flex space-x-3" },
+                    React.createElement('button', {
+                      onClick: () => updateOperatorTraining(editingOperator.name, editingOperator.trainedStations),
+                      className: "flex-1 bg-blue-600 text-white py-2 px-4 rounded-lg hover:bg-blue-700"
+                    },
+                      'Save Changes'
+                    ),
+                    React.createElement('button', {
+                      onClick: () => setEditingOperator(null),
+                      className: "flex-1 bg-gray-300 text-gray-700 py-2 px-4 rounded-lg hover:bg-gray-400"
+                    },
+                      'Cancel'
+                    )
+                  )
+                )
+              )
+            )
+          );
+        };
+
+        ReactDOM.render(React.createElement(OperatorSchedulerDashboard), document.getElementById('root'));
+    </script>
+
+</body></html>
